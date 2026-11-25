@@ -541,6 +541,125 @@ EOF
     echo ""
 }
 
+# Log limits: 1MB, rotate by size, keep 1 old copy. Syslog untouched by design.
+# Mirror of log-limits.sh (keep in sync).
+configure_log_limits() {
+    echo "# Setting log size limits (1MB, rotate 1)..."
+
+    cat > /etc/logrotate.d/fleet <<'EOF'
+/root/new-server.log /root/reverse_ssh.log /root/auto-update.log {
+    weekly
+    minsize 1M
+    rotate 1
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+
+    cat > /etc/logrotate.d/fail2ban <<'EOF'
+/var/log/fail2ban.log {
+    weekly
+    minsize 1M
+    rotate 1
+    compress
+    missingok
+    notifempty
+    create 640 root adm
+    postrotate
+        fail2ban-client flushlogs 1>/dev/null || true
+    endscript
+}
+EOF
+
+    cat > /etc/logrotate.d/unattended-upgrades <<'EOF'
+/var/log/unattended-upgrades/unattended-upgrades.log
+/var/log/unattended-upgrades/unattended-upgrades-dpkg.log
+/var/log/unattended-upgrades/unattended-upgrades-shutdown.log
+{
+    weekly
+    minsize 1M
+    rotate 1
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+
+    cat > /etc/logrotate.d/ufw <<'EOF'
+/var/log/ufw.log
+{
+    weekly
+    minsize 1M
+    rotate 1
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+
+    for _lc in fleet fail2ban unattended-upgrades ufw; do
+        logrotate -d "/etc/logrotate.d/$_lc" >/dev/null 2>&1 \
+            || echo "WARNING: logrotate config $_lc invalid."
+    done
+    unset _lc
+
+    if command -v docker >/dev/null 2>&1; then
+        BEFORE=$(docker ps --format '{{.Names}}' 2>/dev/null | sort)
+        if [ ! -f /etc/docker/daemon.json ]; then
+            echo '{}' > /etc/docker/daemon.json
+        fi
+        DOUT=$(python3 - /etc/docker/daemon.json <<'PYEOF'
+import json, shutil, sys
+p = sys.argv[1]
+try:
+    with open(p) as f:
+        cfg = json.load(f)
+except (FileNotFoundError, ValueError):
+    cfg = {}
+opts = cfg.setdefault("log-opts", {})
+if opts.get("max-size") == "1m" and opts.get("max-file") == "2":
+    print("already ok")
+else:
+    shutil.copy(p, p + ".bak")
+    opts["max-size"] = "1m"
+    opts["max-file"] = "2"
+    with open(p, "w") as f:
+        json.dump(cfg, f, indent=4)
+    print("updated")
+PYEOF
+)
+        echo "daemon.json: $DOUT"
+        if [ "$DOUT" = "updated" ]; then
+            if systemctl is-active --quiet docker; then
+                systemctl restart docker
+                sleep 5
+                AFTER=$(docker ps --format '{{.Names}}' 2>/dev/null | sort)
+                if [ "$BEFORE" = "$AFTER" ]; then
+                    echo "docker restarted, all containers back."
+                else
+                    echo "WARNING: container set changed after restart. Before: [$BEFORE] After: [$AFTER]"
+                fi
+            else
+                echo "docker not running, caps will apply on next start."
+            fi
+        fi
+    else
+        echo "no docker here, skipping log-opts."
+    fi
+
+    mkdir -p /etc/systemd/journald.conf.d
+    printf '[Journal]\nSystemMaxUse=10M\n' > /etc/systemd/journald.conf.d/fleet.conf
+    systemctl restart systemd-journald
+    journalctl --rotate >/dev/null 2>&1 || true
+    journalctl --vacuum-size=10M >/dev/null 2>&1 || true
+    journalctl --disk-usage
+    echo ""
+}
+
 configure_profile() {
     if ! grep -q 'mc-interactive-guard' ~/.profile; then
         cat >> ~/.profile << 'EOF'
@@ -1064,6 +1183,8 @@ finalize_and_reboot() {
         # Match only real default routes with a gateway ('default via ...'),
         # so multipath/proto lines ('default proto static ...') can't leak
         # words like 'static' into GATEWAY/MAIN_IFACE.
+        # NOTE: 'onlink' is required for hosters with an out-of-subnet gateway
+        # (e.g. /32 addresses, OVH-style failover); harmless when on-link.
         local MAIN_IFACE=$(ip -4 route show default | awk '$1=="default" && $2=="via" {print $5; exit}')
         local GATEWAY=$(ip -4 route show default | awk '$1=="default" && $2=="via" {print $3; exit}')
         
@@ -1079,7 +1200,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=$IP_BIN route replace default via $GATEWAY dev $MAIN_IFACE src $OUTBOUND_IP
+ExecStart=$IP_BIN route replace default via $GATEWAY dev $MAIN_IFACE onlink src $OUTBOUND_IP
 RemainAfterExit=yes
 
 [Install]
@@ -1087,7 +1208,7 @@ WantedBy=multi-user.target
 EOF
             systemctl enable set-outbound-route.service || echo "WARNING: enable set-outbound-route failed (continuing)."
             
-            if ! $IP_BIN route replace default via "$GATEWAY" dev "$MAIN_IFACE" src "$OUTBOUND_IP" 2>/dev/null; then
+            if ! $IP_BIN route replace default via "$GATEWAY" dev "$MAIN_IFACE" onlink src "$OUTBOUND_IP" 2>/dev/null; then
                 echo "ERROR: Failed to apply outbound route."
                 systemctl disable set-outbound-route.service
             else
@@ -1124,6 +1245,7 @@ ask_master_password_and_extract
 configure_locales
 configure_fail2ban
 configure_unattended_upgrades
+configure_log_limits
 configure_profile
 apply_system_passwords
 setup_users
