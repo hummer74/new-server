@@ -716,16 +716,110 @@ ask_master_password_and_extract() {
     chmod 644 ~/.ssh/known_hosts 2>/dev/null || true
     chmod 644 ~/.ssh/config 2>/dev/null || true
     chmod +x ~/*.sh 2>/dev/null || true
-    # Merge back live keys the archive may have overwritten (dedupe by line).
-    if [ -n "$KEPT_KEYS" ] && [ -f "$KEPT_KEYS" ]; then
-        touch ~/.ssh/authorized_keys
-        while IFS= read -r keyline || [ -n "$keyline" ]; do
-            [ -z "$keyline" ] && continue
-            grep -Fxq "$keyline" ~/.ssh/authorized_keys || echo "$keyline" >> ~/.ssh/authorized_keys
-        done < "$KEPT_KEYS"
-        rm -f "$KEPT_KEYS"
-        chmod 600 ~/.ssh/authorized_keys
-        echo "Live SSH keys merged back into authorized_keys."
+    # ------------------------------------------------------------------
+    # SSH key audit: show what is already in authorized_keys before install
+    # and let the operator decide what to do with keys that are NOT from
+    # the setup archive. Dedupe is by key material (type+base64), so CRLF
+    # or spacing differences no longer produce duplicates; option-prefixed
+    # lines (restrict,command=...) are preserved verbatim.
+    # ------------------------------------------------------------------
+    if [ -n "${KEPT_KEYS:-}" ] && [ -f "$KEPT_KEYS" ]; then
+        _kg_keys() {
+            tr -d '\r' < "$1" | awk '
+                { line=$0; sub(/^[ \t]+/, "", line) }
+                line == "" { next }
+                line ~ /^#/ { next }
+                {
+                    t=""; b=""; c=""
+                    n=split(line, f, /[ \t]+/)
+                    for (i=1; i<=n; i++) {
+                        if (f[i] ~ /^(ssh-|ecdsa-|sk-)/) { t=f[i]; b=f[i+1]; c=f[i+2]; break }
+                    }
+                    if (t != "" && b != "") print line "\t" t" "b "\t" c
+                }'
+        }
+        _kg_fp() { printf '%s\n' "$1" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}'; }
+        _ask() { _ask_var="${2:-}"; if [ -r /dev/tty ]; then read -r -p "$1" _ask_var < /dev/tty || true; fi; }
+
+        _ARCH="$HOME/.ssh/authorized_keys"
+        _STASH="$KEPT_KEYS"
+        _BAK="$HOME/.ssh/authorized_keys.preinstall.$(date +%Y%m%d-%H%M%S)"
+        cp -a "$_STASH" "$_BAK" 2>/dev/null || true
+
+        _kg_keys "$_ARCH" | cut -f2 | sort -u > "${_STASH}.arch"
+        : > "${_STASH}.foreign"
+        echo ""
+        echo "=== SSH keys already present before install ==="
+        _n=0
+        while IFS=$'\t' read -r _orig _tb _com; do
+            [ -n "${_tb:-}" ] || continue
+            _n=$((_n + 1))
+            if grep -Fxq "$_tb" "${_STASH}.arch"; then
+                _mark="archive"
+            else
+                _mark="FOREIGN"
+                printf '%s\t%s\n' "$_orig" "${_com:-<no comment>}" >> "${_STASH}.foreign"
+            fi
+            printf '  %2d) %-22s %-30s %s\n' "$_n" "$(_kg_fp "$_tb")" "${_com:-<no comment>}" "[$_mark]"
+        done < <(_kg_keys "$_STASH")
+
+        _nf=$(grep -c . "${_STASH}.foreign" 2>/dev/null || true)
+        [ -n "${_nf:-}" ] || _nf=0
+        echo ""
+        echo "Pre-install backup: $_BAK"
+        echo "Keys not present in the setup archive (FOREIGN): $_nf"
+
+        if [ "$_nf" -gt 0 ]; then
+            _kg_mode=""
+            _tries=0
+            while [ -z "$_kg_mode" ]; do
+                _tries=$((_tries + 1))
+                if [ "$_tries" -gt 5 ] || [ ! -r /dev/tty ]; then
+                    _kg_mode="keep"
+                    echo "No interactive answer (or too many invalid entries) — defaulting to KEEP."
+                    break
+                fi
+                _ask "What to do with FOREIGN keys? [K]eep / [D]rop / [S]elect / [A]bort (default K): "
+                case "${_ask_var:-K}" in
+                    K|k) _kg_mode="keep" ;;
+                    D|d) _kg_mode="drop" ;;
+                    S|s) _kg_mode="select" ;;
+                    A|a) echo "ABORT: authorized_keys now holds only archive keys; pre-install backup: $_BAK"
+                         rm -f "$_STASH" "${_STASH}.arch" "${_STASH}.foreign"
+                         exit 1 ;;
+                    *) echo "Enter K, D, S or A." ;;
+                esac
+            done
+        else
+            _kg_mode="keep"
+        fi
+
+        # Append only keys chosen above that the archive does not already carry.
+        : > "${_STASH}.append"
+        while IFS=$'\t' read -r _orig _tb _com; do
+            [ -n "${_tb:-}" ] || continue
+            if grep -Fxq "$_tb" "${_STASH}.arch"; then
+                continue
+            fi
+            _take=0
+            case "$_kg_mode" in
+                keep)   _take=1 ;;
+                drop)   _take=0 ;;
+                select)
+                    _ask "Keep FOREIGN key ${_com:-<no comment>} [$(_kg_fp "$_tb")]? [y/N]: " "n"
+                    case "${_ask_var:-n}" in y|Y) _take=1 ;; *) _take=0 ;; esac ;;
+            esac
+            [ "$_take" -eq 1 ] && printf '%s\n' "$_orig" >> "${_STASH}.append"
+        done < <(_kg_keys "$_STASH")
+
+        _ap=$(grep -c . "${_STASH}.append" 2>/dev/null || true)
+        [ -n "${_ap:-}" ] || _ap=0
+        if [ "$_ap" -gt 0 ]; then
+            cat "${_STASH}.append" >> "$HOME/.ssh/authorized_keys"
+        fi
+        echo "Merged back $_ap pre-existing key(s); foreign-key policy: $_kg_mode."
+        rm -f "$_STASH" "${_STASH}.arch" "${_STASH}.foreign" "${_STASH}.append"
+        chmod 600 "$HOME/.ssh/authorized_keys"
     fi
     # config.env may have arrived inside the archive (top-of-script source ran before extraction).
     if [ -f ./config.env ]; then
