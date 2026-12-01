@@ -842,7 +842,19 @@ ask_master_password_and_extract() {
 
 apply_system_passwords() {
     if [ -f ~/.ssh/passwd.txt ]; then
-       chpasswd < ~/.ssh/passwd.txt
+        local rc=0
+        chpasswd < ~/.ssh/passwd.txt || rc=$?
+        # Never leave plaintext passwords on disk: wipe the file right after use,
+        # even when chpasswd failed (and then abort, so the install is loud about it).
+        if command -v shred >/dev/null 2>&1; then
+            shred -u ~/.ssh/passwd.txt 2>/dev/null || rm -f ~/.ssh/passwd.txt
+        else
+            rm -f ~/.ssh/passwd.txt
+        fi
+        if [ "$rc" -ne 0 ]; then
+            echo "ERROR: chpasswd failed (rc=$rc); ~/.ssh/passwd.txt wiped anyway." >&2
+            exit 1
+        fi
     fi
 }
 
