@@ -842,22 +842,55 @@ ask_master_password_and_extract() {
 
 apply_system_passwords() {
     if [ -f ~/.ssh/passwd.txt ]; then
-        local rc=0
+        local rc=0 bad=""
         chpasswd < ~/.ssh/passwd.txt || rc=$?
+
+        # Verify the result, not only the exit code: re-hash every password from the
+        # file with the salt now present in /etc/shadow and compare. Prints the users
+        # whose stored hash does not match (empty = all applied). Works with any
+        # crypt algorithm the host libc supports (yescrypt, sha512, ...).
+        if command -v perl >/dev/null 2>&1; then
+            bad=$(perl -e '
+                my $sf = $ENV{SHADOW_FILE} || "/etc/shadow";
+                open my $fh, "<", $ARGV[0] or exit 0;
+                my %pw;
+                while (<$fh>) {
+                    s/\s+\z//;
+                    my ($u, $p) = split /:/, $_;
+                    $pw{$u} = $p if defined $u && defined $p;
+                }
+                open my $sh, "<", $sf or exit 0;
+                my %h;
+                while (<$sh>) {
+                    s/\s+\z//;
+                    my ($u, $p) = split /:/, $_;
+                    $h{$u} = $p if defined $u;
+                }
+                for my $u (sort keys %pw) {
+                    my $x = $h{$u}; next unless defined $x;
+                    my $c = crypt($pw{$u}, $x);
+                    print "$u\n" unless defined $c && $c eq $x;
+                }
+            ' ~/.ssh/passwd.txt 2>/dev/null)
+            if [ -n "$bad" ]; then
+                rc=1
+                echo "ERROR: password not applied for: $(printf '%s' "$bad" | tr '\n' ' ')" >&2
+            fi
+        fi
+
         # Never leave plaintext passwords on disk: wipe the file right after use,
-        # even when chpasswd failed (and then abort, so the install is loud about it).
+        # even when the apply or the verification failed (and then abort loudly).
         if command -v shred >/dev/null 2>&1; then
             shred -u ~/.ssh/passwd.txt 2>/dev/null || rm -f ~/.ssh/passwd.txt
         else
             rm -f ~/.ssh/passwd.txt
         fi
         if [ "$rc" -ne 0 ]; then
-            echo "ERROR: chpasswd failed (rc=$rc); ~/.ssh/passwd.txt wiped anyway." >&2
+            echo "ERROR: passwd apply failed (rc=$rc); ~/.ssh/passwd.txt wiped anyway." >&2
             exit 1
         fi
     fi
 }
-
 setup_users() {
     printf "\\033[33m# Add ordinary user OPOSSUM with PASSWORD!\\033[0m\\n"
     if grep -q "^opossum:" /etc/passwd; then
