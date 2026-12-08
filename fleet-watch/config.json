@@ -1,0 +1,119 @@
+{
+ "reminder_hours": 6,
+ "state_file": "state/state.json",
+ "ssh": {
+  "config": "C:/0_AI_Hub/.ssh-agent/config",
+  "key": "C:/0_AI_Hub/.ssh-agent/id_hermes",
+  "known_hosts": "C:/0_AI_Hub/.ssh-agent/known_hosts",
+  "timeout": 8
+ },
+ "thresholds": {
+  "disk_pct": 88,
+  "mem_avail_pct": 8,
+  "load_factor": 3.0,
+  "steal_pct": 20
+ },
+ "hosts": [
+  {
+   "name": "01-RO",
+   "alias": "01-22RO.195",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw",
+    "tailscaled"
+   ]
+  },
+  {
+   "name": "02-NL",
+   "alias": "02-22NL.23",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw",
+    "tailscaled"
+   ]
+  },
+  {
+   "name": "03-RU",
+   "alias": "03-22RU.193",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw"
+   ]
+  },
+  {
+   "name": "04-FN",
+   "alias": "04-22FN.206",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw",
+    "tailscaled"
+   ]
+  },
+  {
+   "name": "05-DE",
+   "alias": "05-22DE_DOUBLE.170-191",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw",
+    "tailscaled"
+   ]
+  },
+  {
+   "name": "06-GB",
+   "alias": "06-22GB.221",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw",
+    "tailscaled"
+   ]
+  },
+  {
+   "name": "07-Pablo",
+   "alias": "07-22Pablo.194",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw",
+    "tailscaled"
+   ]
+  },
+  {
+   "name": "071-Pablo",
+   "alias": "071-22Pablo.145",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw",
+    "tailscaled"
+   ]
+  },
+  {
+   "name": "08-Basil",
+   "alias": "08-22Basil.23",
+   "port": 22,
+   "services": [
+    "ssh",
+    "fail2ban",
+    "ufw",
+    "tailscaled"
+   ]
+  }
+ ],
+ "csv_file": "state/steal.csv",
+ "hysteresis": 2,
+ "heavy_every_min": 15
+}
