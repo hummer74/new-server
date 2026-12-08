@@ -82,20 +82,8 @@ def write_state(path: str, state: dict) -> None:
 
 
 def collect(host: dict, ssh: dict, heavy: bool = True) -> tuple[dict, str | None]:
-    """Run the remote passport script. Returns (values, error).
-
-    One long-lived master per host (ControlMaster/ControlPersist) so the 5-minute
-    ticks do not open a new authenticated session every time; on any control-master
-    trouble the call falls back to a direct connection instead of reporting a fault.
-    """
+    """Run the remote passport script. Returns (values, error)."""
     payload = REMOTE_LIGHT + (REMOTE_HEAVY if heavy else "")
-    sockdir = os.path.join(BASE, "state")
-    os.makedirs(sockdir, exist_ok=True)
-    ctl = [
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=" + os.path.join(sockdir, "cm-%h-%p"),
-        "-o", "ControlPersist=600",
-    ]
     args = [
         "ssh",
         "-F", ssh["config"],
@@ -110,34 +98,15 @@ def collect(host: dict, ssh: dict, heavy: bool = True) -> tuple[dict, str | None
         host["alias"],
         "bash -s",
     ]
-
-    def run(argv: list[str]) -> subprocess.CompletedProcess:
-        return subprocess.run(argv, input=payload.encode("utf-8"), capture_output=True,
-                              text=False, timeout=int(ssh.get("timeout", 8)) + 25)
-
-    attempts = [args]
-    no_ctl = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
-    idx = args.index("-p")
-    attempts.append(args[:idx] + no_ctl + args[idx:])
-
-    proc = None
-    last_exc = None
-    for argv in attempts:
-        try:
-            proc = run(argv)
-        except subprocess.TimeoutExpired:
-            last_exc = "timeout"
-            continue
-        except OSError as exc:
-            last_exc = str(exc)
-            continue
-        text_err = (proc.stderr or b"").decode("utf-8", "replace").lower()
-        if proc.returncode != 0 and ("control master" in text_err or "control socket" in text_err):
-            last_exc = text_err.strip().splitlines()[-1] if text_err.strip() else "control master"
-            continue
-        break
-    if proc is None:
-        return {}, str(last_exc)
+    try:
+        proc = subprocess.run(
+            args, input=payload.encode("utf-8"), capture_output=True, text=False,
+            timeout=int(ssh.get("timeout", 8)) + 25,
+        )
+    except subprocess.TimeoutExpired:
+        return {}, "timeout"
+    except OSError as exc:
+        return {}, str(exc)
 
     out = (proc.stdout or b"").decode("utf-8", "replace")
     err = (proc.stderr or b"").decode("utf-8", "replace")
