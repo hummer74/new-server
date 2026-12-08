@@ -129,6 +129,16 @@ def num(values: dict, key: str, default: int = 0) -> int:
         return default
 
 
+def compact_flags(value: str) -> str:
+    """lsattr flags: collapse runs of '-' so `----i---------e-------` becomes `-i-e-`."""
+    out: list[str] = []
+    for ch in value:
+        if ch == "-" and out and out[-1] == "-":
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
 def evaluate(host: dict, values: dict, prev: dict, cfg: dict, heavy: bool = True) -> list[dict]:
     """Return a list of {id, bad, text, value} for one reachable host."""
     th = cfg["thresholds"]
@@ -194,24 +204,28 @@ def evaluate(host: dict, values: dict, prev: dict, cfg: dict, heavy: bool = True
 
     # --- change detectors (compared to the previous observed value) ---
     if heavy:
-      for check_id, vkey, label in (
-        ("ak_hash", "AKH", "authorized_keys"),
-        ("ak_flags", "AKF", "флаги authorized_keys"),
-        ("sshd", "SSHD", "sshd-вход"),
-        ("route_src", "ROUTE_SRC", "src маршрута"),
-        ("ext_ip", "EXTIP", "внешний IP"),
+      for check_id, vkey, label, verb in (
+        ("ak_hash", "AKH", "authorized_keys", "изменился"),
+        ("ak_flags", "AKF", "флаги ключей", "изменились"),
+        ("sshd", "SSHD", "sshd-вход", "изменился"),
+        ("route_src", "ROUTE_SRC", "src маршрута", "изменился"),
+        ("ext_ip", "EXTIP", "внешний IP", "изменился"),
       ):
         cur = (values.get(vkey) or "").strip()
         if not cur or cur == "unknown":
             continue
         old = (prev.get(check_id) or {}).get("value")
+        if check_id == "ak_flags":
+            cur = compact_flags(cur)
+            if isinstance(old, str):
+                old = compact_flags(old)
         if old is None or old == "":
             items.append({"id": check_id, "bad": False, "text": "", "value": cur, "baseline": True, "label": label})
             continue
         if cur != old:
             items.append({
                 "id": check_id, "bad": True,
-                "text": "%s изменился: было %s, стало %s" % (label, str(old)[:24], cur[:24]),
+                "text": "%s %s: было %s, стало %s" % (label, verb, str(old)[:24], cur[:24]),
                 "value": cur, "label": label,
             })
         else:
