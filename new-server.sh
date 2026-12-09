@@ -14,9 +14,10 @@ LOG_FILE="/root/new-server.log"
 SWAP_SIZE_MB=512
 # Silent liveness endpoint for host pollers (see configure_liveness_probe).
 LIVENESS_PORT="${LIVENESS_PORT:-22220}"
-# Who may reach the liveness endpoint: the tailnet plus the known egresses of
-# the pollers (GoProxy instances). Extend in config.env if a poller moves.
-LIVENESS_ALLOW="${LIVENESS_ALLOW:-100.64.0.0/10 94.51.7.0/24 94.51.78.0/24 46.20.179.0/24 176.56.1.0/24 31.163.19.0/24 194.58.68.0/24 212.192.253.154/32}"
+# The endpoint is open to the world on purpose: it answers ONLY to a client
+# that greets with "GOPROXY-LIVE v1 <token>". Everyone else gets silence and
+# nothing is logged. Same token goes into [Network] LivenessToken on pollers.
+LIVENESS_TOKEN="${LIVENESS_TOKEN:-}"
 
 SSH_PORTS=(22 24940)
 
@@ -1001,21 +1002,48 @@ configure_ufw() {
 configure_liveness_probe() {
     # Quiet liveness channel for pollers (GoProxy on the owner machines).
     # ICMP echo is disabled fleet-wide (net.ipv4/ipv6 icmp_echo_ignore_all=1),
-    # so a host check must not touch sshd either: a bare TCP connect to :22
-    # makes sshd log kex_exchange_identification for every probe. This unit is a
-    # dumb listener — accept, close, write nothing (stdout/stderr to /dev/null).
+    # and a bare TCP dial to :22 makes sshd log kex_exchange_identification for
+    # every probe. So: a dumb listener that answers "OK" only to a client
+    # greeting with "GOPROXY-LIVE v1 <token>" and stays silent otherwise —
+    # no data for scanners, no log line anywhere, no auth.
+    # Concurrency: socat forks one child per connection (max-children=64 caps
+    # it), so N simultaneous pollers are served by N children; idle connections
+    # are cut after 1s (-T1).
     echo "Configuring silent liveness endpoint on tcp/$LIVENESS_PORT..."
     command -v socat >/dev/null 2>&1 || { echo "ERROR: socat missing"; exit 1; }
+    if [ -z "${LIVENESS_TOKEN:-}" ]; then
+        LIVENESS_TOKEN="$(openssl rand -hex 16)"
+        echo "WARNING: LIVENESS_TOKEN was empty — generated a per-host token."
+        echo "         Put this value into [Network] LivenessToken on the pollers:"
+        echo "         $LIVENESS_TOKEN"
+    fi
+    # Readable by the DynamicUser that runs the gate (0644: no local user base
+    # on these boxes; the value also lives in the client binary, it is not an
+    # authentication secret but a politeness filter).
+    printf '%s
+' "$LIVENESS_TOKEN" > /etc/liveness.token
+    chmod 644 /etc/liveness.token
+    cat > /usr/local/sbin/liveness-gate.sh <<'GATE'
+#!/bin/sh
+# Answer only to "GOPROXY-LIVE v1 <token>". Everything else: silence, no logs.
+IFS= read -r line
+token="$(cat /etc/liveness.token 2>/dev/null)"
+if [ -n "$token" ] && [ "$line" = "GOPROXY-LIVE v1 $token" ]; then
+    printf 'OK
+'
+fi
+exit 0
+GATE
+    chmod 755 /usr/local/sbin/liveness-gate.sh
     cat > /etc/systemd/system/liveness.service <<UNIT
 [Unit]
-Description=Silent liveness probe endpoint (accept and close, writes no logs)
+Description=Silent liveness probe endpoint (answers only to token holders)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/socat -u TCP-LISTEN:${LIVENESS_PORT},fork,reuseaddr,backlog=32 EXEC:/bin/true
-User=nobody
-Group=nogroup
+ExecStart=/usr/bin/socat -T1 TCP-LISTEN:${LIVENESS_PORT},fork,reuseaddr,backlog=32,max-children=64 EXEC:/usr/local/sbin/liveness-gate.sh
+DynamicUser=yes
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
@@ -1031,13 +1059,10 @@ UNIT
     systemctl daemon-reload
     systemctl enable liveness.service
     systemctl restart liveness.service || { echo "ERROR: liveness.service failed to start"; exit 1; }
-    local src
-    for src in $LIVENESS_ALLOW; do
-        ufw delete allow from "$src" to any port "$LIVENESS_PORT" proto tcp 2>/dev/null || true
-        ufw allow from "$src" to any port "$LIVENESS_PORT" proto tcp comment "liveness probe" || { echo "ERROR: ufw allow failed for $src"; exit 1; }
-        echo "  allowed $src -> tcp/$LIVENESS_PORT"
-    done
-    echo "Liveness endpoint is up (silent, no auth, no logs)."
+    # Open to the world by design; the gate is the filter. Drop stale per-source rules.
+    ufw delete allow "$LIVENESS_PORT/tcp" 2>/dev/null || true
+    ufw allow "$LIVENESS_PORT/tcp" comment "liveness probe (token gate)" || { echo "ERROR: ufw allow failed"; exit 1; }
+    echo "Liveness endpoint is up (token-gated, silent to strangers)."
     echo ""
 }
 
