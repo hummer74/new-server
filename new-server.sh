@@ -15,8 +15,8 @@ SWAP_SIZE_MB=512
 # Silent liveness endpoint for host pollers (see configure_liveness_probe).
 LIVENESS_PORT="${LIVENESS_PORT:-22220}"
 # The endpoint is open to the world on purpose: it answers ONLY to a client
-# that greets with "GOPROXY-LIVE v1". Everyone else gets silence and nothing is
-# logged. No token, no per-host secret: the greeting identifies the software.
+# that sends the fleet liveness code (16 random bytes, hex). Everyone else gets
+# silence and nothing is logged.
 
 SSH_PORTS=(22 24940)
 
@@ -1002,9 +1002,9 @@ configure_liveness_probe() {
     # Quiet liveness channel for pollers (GoProxy on the owner machines).
     # ICMP echo is disabled fleet-wide (net.ipv4/ipv6 icmp_echo_ignore_all=1),
     # and a bare TCP dial to :22 makes sshd log kex_exchange_identification for
-    # every probe. So: a dumb listener that answers "OK" only to a client
-    # greeting with "GOPROXY-LIVE v1" and stays silent otherwise — no data for
-    # scanners, no log line anywhere, no auth, no secret to distribute.
+    # every probe. So: a dumb listener that answers "OK" only to the fleet's
+    # 16-byte liveness code (hex) and stays silent otherwise — no data for
+    # scanners, no log line anywhere, no auth.
     # Concurrency: socat forks one child per connection (max-children=64 caps
     # it), so N simultaneous pollers are served by N children; idle connections
     # are cut after 1s (-T1).
@@ -1012,9 +1012,10 @@ configure_liveness_probe() {
     command -v socat >/dev/null 2>&1 || { echo "ERROR: socat missing"; exit 1; }
     cat > /usr/local/sbin/liveness-gate.sh <<'GATE'
 #!/bin/sh
-# Answer only to the GoProxy greeting. Everything else: silence, no logs.
+# Answer only to the fleet liveness code (16 random bytes, hex). Everything
+# else: silence, no logs.
 IFS= read -r line
-if [ "$line" = "GOPROXY-LIVE v1" ]; then
+if [ "$line" = "53468647db0fdb8f6c535c6f2689aa7a" ]; then
     printf 'OK
 '
 fi
@@ -1049,7 +1050,7 @@ UNIT
     # Open to the world by design; the greeting is the filter.
     ufw delete allow "$LIVENESS_PORT/tcp" 2>/dev/null || true
     ufw allow "$LIVENESS_PORT/tcp" comment "liveness probe (GoProxy greeting)" || { echo "ERROR: ufw allow failed"; exit 1; }
-    echo "Liveness endpoint is up (answers only to GoProxy)."
+    echo "Liveness endpoint is up (answers only to the fleet code)."
     echo ""
 }
 
