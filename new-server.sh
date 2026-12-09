@@ -12,6 +12,12 @@ LOG_FILE="/root/new-server.log"
 
 # System settings
 SWAP_SIZE_MB=512
+# Silent liveness endpoint for host pollers (see configure_liveness_probe).
+LIVENESS_PORT="${LIVENESS_PORT:-22220}"
+# Who may reach the liveness endpoint: the tailnet plus the known egresses of
+# the pollers (GoProxy instances). Extend in config.env if a poller moves.
+LIVENESS_ALLOW="${LIVENESS_ALLOW:-100.64.0.0/10 94.51.7.0/24 94.51.78.0/24 46.20.179.0/24 176.56.1.0/24 31.163.19.0/24 194.58.68.0/24 212.192.253.154/32}"
+
 SSH_PORTS=(22 24940)
 
 # Security & Fail2ban (secret: real value comes from config.env inside the archive)
@@ -436,7 +442,7 @@ EOF
 
 install_packages() {
     echo "# Install standard tools and security packages..."
-    DEBIAN_FRONTEND=noninteractive apt-get install -y sudo ufw cron rsyslog mc curl wget unzip p7zip-full htop unattended-upgrades apt-listchanges bsd-mailx iptables fail2ban dos2unix locales screen dnsutils openssl gpg autossh python3-systemd git nftables wireguard-tools jq needrestart || { echo "ERROR: package installation failed"; exit 1; }
+    DEBIAN_FRONTEND=noninteractive apt-get install -y sudo ufw cron rsyslog mc curl wget unzip p7zip-full htop unattended-upgrades apt-listchanges bsd-mailx iptables fail2ban dos2unix locales screen dnsutils openssl gpg autossh socat python3-systemd git nftables wireguard-tools jq needrestart || { echo "ERROR: package installation failed"; exit 1; }
 }
 
 configure_locales() {
@@ -992,6 +998,49 @@ configure_ufw() {
     echo ""
 }
 
+configure_liveness_probe() {
+    # Quiet liveness channel for pollers (GoProxy on the owner machines).
+    # ICMP echo is disabled fleet-wide (net.ipv4/ipv6 icmp_echo_ignore_all=1),
+    # so a host check must not touch sshd either: a bare TCP connect to :22
+    # makes sshd log kex_exchange_identification for every probe. This unit is a
+    # dumb listener — accept, close, write nothing (stdout/stderr to /dev/null).
+    echo "Configuring silent liveness endpoint on tcp/$LIVENESS_PORT..."
+    command -v socat >/dev/null 2>&1 || { echo "ERROR: socat missing"; exit 1; }
+    cat > /etc/systemd/system/liveness.service <<UNIT
+[Unit]
+Description=Silent liveness probe endpoint (accept and close, writes no logs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/socat -u TCP-LISTEN:${LIVENESS_PORT},fork,reuseaddr,backlog=32 EXEC:/bin/true
+User=nobody
+Group=nogroup
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=always
+RestartSec=2
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable liveness.service
+    systemctl restart liveness.service || { echo "ERROR: liveness.service failed to start"; exit 1; }
+    local src
+    for src in $LIVENESS_ALLOW; do
+        ufw delete allow from "$src" to any port "$LIVENESS_PORT" proto tcp 2>/dev/null || true
+        ufw allow from "$src" to any port "$LIVENESS_PORT" proto tcp comment "liveness probe" || { echo "ERROR: ufw allow failed for $src"; exit 1; }
+        echo "  allowed $src -> tcp/$LIVENESS_PORT"
+    done
+    echo "Liveness endpoint is up (silent, no auth, no logs)."
+    echo ""
+}
+
 is_self_z_jumper() {
     # True (0) when this host IS the z-jumper: any resolution of
     # Z_ROUTER_HOST matches a local global IPv4. Hostname is NOT used
@@ -1390,6 +1439,7 @@ apply_system_passwords
 setup_users
 cleanup_markers
 configure_ufw
+configure_liveness_probe
 setup_reverse_tunnel
 setup_tailscale_exit_node
 configure_cron
